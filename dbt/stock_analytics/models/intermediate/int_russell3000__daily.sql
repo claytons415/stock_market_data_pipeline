@@ -7,14 +7,18 @@
 ) }}
 
 WITH russell_3000 AS (
+    -- Time-aware dimension: defines when a ticker is considered part of the Russell 3000
     SELECT *
     FROM {{ ref('stg_russell3000__constituents') }}
 ),
 
 full_market AS (
-    SELECT DISTINCT *
+    -- Daily market fact data at ticker × trade_date grain
+    SELECT DISTINCT *  -- DISTINCT used defensively to guard against upstream duplication
     FROM {{ ref('stg_daily_stocks') }}
     {% if is_incremental() %}
+        -- On incremental runs, only reprocess recent days
+        -- Handles late data, corrections, and retries
         WHERE trade_date >= (
             SELECT DATEADD(day, -4, MAX(trade_date))
             FROM {{ this }}
@@ -23,6 +27,8 @@ full_market AS (
 ),
 
 joined AS (
+    -- Enrich daily prices with Russell 3000 attributes
+    -- Join is point-in-time correct using valid_from / valid_to
     SELECT 
         f.ticker,
         f.trade_date,
@@ -46,12 +52,14 @@ joined AS (
 ),
 
 {% if is_incremental() %}
+-- Pull historical rows from the already-built table
+-- This lets today’s rows look back at yesterday even when yesterday is NOT in the current incremental slice
 prev_day_close AS (
     SELECT
         ticker,
         trade_date,
         close AS prev_close
-    FROM {{ this }}
+    FROM {{ this }}  -- the existing INT_RUSSELL3000__DAILY table
 ),
 {% endif %}
 
@@ -59,12 +67,17 @@ final AS (
     SELECT
         j.*,
 
+        -- Counts how many times this ticker has appeared since it last entered the index
+        -- Resets only if the ticker disappears and later reappears
         ROW_NUMBER() OVER (
             PARTITION BY j.ticker
             ORDER BY j.trade_date
         ) AS consecutive_trading_days,
 
         {% if is_incremental() %}
+        -- Get yesterday's close:
+        -- 1) Use LAG if yesterday is in the current slice
+        -- 2) Otherwise fall back to the historical table
         COALESCE(
             LAG(j.close) OVER (
                 PARTITION BY j.ticker
@@ -73,12 +86,16 @@ final AS (
             p.prev_close
         ) AS yesterday_close,
         {% else %}
+        -- On full builds, all history is present
+        -- LAG alone is sufficient
         LAG(j.close) OVER (
             PARTITION BY j.ticker
             ORDER BY j.trade_date
         ) AS yesterday_close,
         {% endif %}
 
+        -- Flags the first day a ticker appears in the dataset
+        -- If there is no previous row for this ticker, it is new
         CASE 
             WHEN LAG(j.ticker) OVER (
                 PARTITION BY j.ticker
@@ -91,6 +108,8 @@ final AS (
     FROM joined AS j
 
     {% if is_incremental() %}
+    -- Join today's row to yesterday's row from history
+    -- Needed when yesterday is outside the incremental window
     LEFT JOIN prev_day_close AS p
         ON j.ticker = p.ticker
        AND j.trade_date = DATEADD(day, 1, p.trade_date)
@@ -98,3 +117,4 @@ final AS (
 )
 
 SELECT * FROM final
+
